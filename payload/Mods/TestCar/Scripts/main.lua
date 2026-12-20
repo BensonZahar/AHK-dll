@@ -1,10 +1,13 @@
--- TestCar v5: настоящая машина-призрак сквозь стены + аккуратная полоска. Поиск по серверному ID (NetworkID).
+-- TestCar v6: машина-призрак сквозь стены + полоска-указатель. Поиск по серверному ID (NetworkID).
+-- v6: указатель за краем экрана идёт по настоящему направлению; если машина выгрузилась/в пуле — оранжевая полоска на
+--     последнюю известную позицию; /tcar far on|off — дальняя прорисовка; в %TEMP%\tcar_log.txt раз в ~3 с пишется позиция.
 --
 -- /tcar <id>               показать машину (по умолчанию: призрак машины + мягкая полоска)
 -- /tcar off                убрать всё и вернуть материалы машины
 -- /tcar car real|box|off   real = настоящая машина-призрак, box = каркас, off = без машины
 -- /tcar line on|off        мягкая полоска + точка на машине
 -- /tcar occ off|on         off = отключить occlusion culling (если машина пропадает за стеной); on = вернуть как было
+-- /tcar far on|off         on = увеличить дальность прорисовки (r.ViewDistanceScale), чтобы призрак не пропадал вдали
 -- /tcar swap | col         только для каркаса box (повернуть оси / габариты по коллизии)
 -- /tcar cars | dump        список машин в логе / поля VehiclePool
 local UEHelpers = require("UEHelpers")
@@ -23,6 +26,9 @@ local uid = 0
 local COLOR_BOX  = { R = 0.25, G = 1.00, B = 0.45, A = 0.85 }
 local COLOR_LINE = { R = 0.45, G = 0.85, B = 1.00, A = 0.50 } -- мягкая голубая полоска
 local COLOR_DOT  = { R = 0.45, G = 0.85, B = 1.00, A = 0.85 }
+local COLOR_LAST = { R = 1.00, G = 0.60, B = 0.10, A = 0.70 } -- оранжевая: «последняя известная позиция»
+local FAR_SCALE  = 10
+local lastSeen, tracerIsLast = {}, false
 local THICK_BOX, THICK_LINE, DOT_SIZE = 2, 2, 8
 local NEAR = 10
 local MAXL = 25
@@ -239,6 +245,33 @@ local function setOcclusion(disable)
 end
 
 ---------------------------------------------------------------------------
+-- дальняя прорисовка: призрак не должен пропадать из-за distance culling
+---------------------------------------------------------------------------
+local farSaved = nil
+local function setFar(enable)
+    local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+    local function get(n)
+        local ok, v = pcall(function() return ksl:GetConsoleVariableFloatValue(n) end)
+        if ok and type(v) == "number" then return v end
+        ok, v = pcall(function() return ksl:GetConsoleVariableIntValue(n) end)
+        if ok and type(v) == "number" then return v end
+    end
+    local function run(cmd)
+        pcall(function() ksl:ExecuteConsoleCommand(UEHelpers.GetWorld(), cmd, UEHelpers.GetPlayerController()) end)
+    end
+    if enable then
+        if not farSaved then farSaved = { v = get("r.ViewDistanceScale") or 1 } end
+        run("r.ViewDistanceScale " .. FAR_SCALE)
+        log("дальняя прорисовка включена: r.ViewDistanceScale " .. FAR_SCALE .. " (было " .. tostring(farSaved.v) .. "). Вернуть: /tcar far off")
+    else
+        local v = farSaved and farSaved.v or 1
+        run("r.ViewDistanceScale " .. v)
+        farSaved = nil
+        log("дальняя прорисовка возвращена: r.ViewDistanceScale " .. v)
+    end
+end
+
+---------------------------------------------------------------------------
 -- UI: пул линий + точка на машине
 ---------------------------------------------------------------------------
 local function makeUI()
@@ -268,6 +301,7 @@ local function makeUI()
     d:SetVisibility(1)
     w:AddToViewport(100)
     w:SetVisibility(3)
+    tracerIsLast = false
     return { w = w, lines = lines, dot = { b = d, slot = dslot, vis = false, frame = 0 } }
 end
 
@@ -365,15 +399,94 @@ local EDGES = {
 }
 
 ---------------------------------------------------------------------------
+-- камера и экранная точка
+---------------------------------------------------------------------------
+local function cameraCtx()
+    local pc = UEHelpers.GetPlayerController()
+    local cam = pc.PlayerCameraManager
+    local c, r = cam:GetCameraLocation(), cam:GetCameraRotation()
+    local fov = math.rad(cam:GetFOVAngle())
+    local lib = StaticFindObject("/Script/UMG.Default__WidgetLayoutLibrary")
+    local size, scale = lib:GetViewportSize(pc), lib:GetViewportScale(pc)
+    local W, H = size.X / scale, size.Y / scale
+    local focal = (W / 2) / math.tan(fov / 2)
+    local yaw, pitch = math.rad(r.Yaw), math.rad(r.Pitch)
+    local cy, sy, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
+    local function toCam(x, y, z)
+        local dx, dy, dz = x - c.X, y - c.Y, z - c.Z
+        local fwd = dx * cp * cy + dy * cp * sy + dz * sp
+        local right = -dx * sy + dy * cy
+        local up = -dx * sp * cy - dy * sp * sy + dz * cp
+        return right, up, fwd
+    end
+    return { c = c, W = W, H = H, focal = focal, toCam = toCam }
+end
+
+-- Точка на экране для мировой точки. Вне экрана (в т.ч. за спиной) — на краю экрана в НАСТОЯЩЕМ направлении
+-- (раньше X и Y обрезались по отдельности, и полоска уходила в угол, не указывая на машину).
+local function screenPoint(ctx, right, up, fwd)
+    local W, H, m = ctx.W, ctx.H, 24
+    local dx, dy
+    if fwd > 1 then
+        local k = ctx.focal / fwd
+        local x, y = W / 2 + right * k, H / 2 - up * k
+        if x >= m and x <= W - m and y >= m and y <= H - m then return x, y end
+        dx, dy = x - W / 2, y - H / 2
+    else
+        dx, dy = right, -up
+        if math.abs(dx) < 1 and math.abs(dy) < 1 then dx, dy = 0, 1 end
+    end
+    local hw, hh = W / 2 - m, H / 2 - m
+    local t = math.min(hw / math.max(math.abs(dx), 1e-6), hh / math.max(math.abs(dy), 1e-6))
+    return W / 2 + dx * t, H / 2 + dy * t
+end
+
+local function setTracerColor(isLast)
+    if tracerIsLast == isLast then return end
+    tracerIsLast = isLast
+    pcall(function() ui.lines[TRACER].b:SetBrushColor(isLast and COLOR_LAST or COLOR_LINE) end)
+    pcall(function() ui.dot.b:SetBrushColor(isLast and COLOR_LAST or COLOR_DOT) end)
+end
+
+local function pointTo(ctx, x, y, z, isLast)
+    local right, up, fwd = ctx.toCam(x, y, z)
+    local sx, sy = screenPoint(ctx, right, up, fwd)
+    setTracerColor(isLast)
+    setLine(TRACER, ctx.W / 2, ctx.H - 10, sx, sy, THICK_LINE)
+    setDot(sx, sy)
+end
+
+---------------------------------------------------------------------------
 -- отрисовка
 ---------------------------------------------------------------------------
 local function draw()
     xr.tick = xr.tick + 1
     if not target then return hide() end
     local car, field = findCar(target)
-    if not car then
+
+    -- машина «есть», но позиция мусорная (актор в пуле / не прогружена) — считаем, что её нет
+    local px, py, pz, junk
+    if car then
+        local okL, l = pcall(function() return car:K2_GetActorLocation() end)
+        if okL then px, py, pz = vecXYZ(l) end
+        if not px or (math.abs(px) + math.abs(py) + math.abs(pz) < 1) or pz < -20000 then junk = true end
+    end
+
+    if not car or junk then
         if xr.carAddr then xrayRestore() end
-        state("машина с NetworkID " .. target .. " не найдена. " .. carsInfo())
+        local ls = lastSeen[target]
+        if ls then
+            local ctx = cameraCtx()
+            if not ui or not valid(ui.w) then ui = makeUI() end
+            frameNo = frameNo + 1
+            pointTo(ctx, ls.x, ls.y, ls.z, true)
+            hideUnused()
+            ui.w:SetVisibility(3)
+            state(string.format("машина %s %s — оранжевая полоска на последнюю известную позицию (%d с назад)",
+                tostring(target), car and "в пуле (позиция недействительна)" or "не прогружена", os.time() - ls.t))
+            return
+        end
+        state("машина с NetworkID " .. target .. (car and " в пуле/не прогружена (позиция недействительна)" or (" не найдена. " .. carsInfo())))
         return hide()
     end
 
@@ -387,25 +500,8 @@ local function draw()
         xrayRestore()
     end
 
-    local pc = UEHelpers.GetPlayerController()
-    local cam = pc.PlayerCameraManager
-    local c, r = cam:GetCameraLocation(), cam:GetCameraRotation()
-    local fov = math.rad(cam:GetFOVAngle())
-    local lib = StaticFindObject("/Script/UMG.Default__WidgetLayoutLibrary")
-    local size, scale = lib:GetViewportSize(pc), lib:GetViewportScale(pc)
-    local W, H = size.X / scale, size.Y / scale
-    local focal = (W / 2) / math.tan(fov / 2)
-
-    local yaw, pitch = math.rad(r.Yaw), math.rad(r.Pitch)
-    local cy, sy, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
-
-    local function toCam(x, y, z)
-        local dx, dy, dz = x - c.X, y - c.Y, z - c.Z
-        local fwd = dx * cp * cy + dy * cp * sy + dz * sp
-        local right = -dx * sy + dy * cy
-        local up = -dx * sp * cy - dy * sp * sy + dz * cp
-        return right, up, fwd
-    end
+    local ctx = cameraCtx()
+    local toCam, W, H, focal = ctx.toCam, ctx.W, ctx.H, ctx.focal
 
     if not ui or not valid(ui.w) then ui = makeUI() end
     frameNo = frameNo + 1
@@ -443,25 +539,15 @@ local function draw()
     end
 
     -- мягкая полоска + точка. В режиме box полоска показывается и как указатель, если каркас не виден
+    local lx, ly, lz = px, py, pz
+    if bx then lx, ly, lz = bx.cx, bx.cy, bx.cz end
     if showLine or (carMode == "box" and drawn == 0) then
-        local cx, cyy, cz
-        if bx then
-            cx, cyy, cz = bx.cx, bx.cy, bx.cz
-        else
-            local l = car:K2_GetActorLocation()
-            cx, cyy, cz = l.X, l.Y, l.Z
-        end
-        local right, up, fwd = toCam(cx, cyy, cz)
-        local x, y
-        if fwd > 1 then
-            local k = focal / fwd
-            x, y = W / 2 + right * k, H / 2 - up * k
-            x, y = math.max(0, math.min(W, x)), math.max(0, math.min(H, y))
-        else
-            x, y = (right >= 0) and W or 0, H * 0.7
-        end
-        setLine(TRACER, W / 2, H - 10, x, y, THICK_LINE)
-        setDot(x, y)
+        pointTo(ctx, lx, ly, lz, false)
+    end
+    lastSeen[target] = { x = lx, y = ly, z = lz, t = os.time() }
+    if xr.tick % 100 == 0 then
+        local dist = math.sqrt((lx - ctx.c.X) ^ 2 + (ly - ctx.c.Y) ^ 2 + (lz - ctx.c.Z) ^ 2) / 100
+        flog(string.format("поз id=%s: (%.0f, %.0f, %.0f) до камеры %.0f м, hidden=%s", tostring(target), lx, ly, lz, dist, tostring(prop(car, "bHidden"))))
     end
 
     hideUnused()
@@ -479,7 +565,12 @@ local function command(arg)
     a2 = a2 or ""
     if a1 == "status" or a1 == "cars" then log(carsInfo()); return end
     if a1 == "dump" then return dump() end
-    if a1 == "off" then target = nil; xrayRestore(); log("выключено"); return end
+    if a1 == "off" then target = nil; lastSeen = {}; xrayRestore(); log("выключено"); return end
+    if a1 == "far" then
+        if a2 == "on" then setFar(true) elseif a2 == "off" then setFar(false)
+        else log("использование: tcar far on|off") end
+        return
+    end
     if a1 == "car" then
         if a2 == "real" or a2 == "box" or a2 == "off" then
             carMode = a2; lastState = ""; log("car: " .. carMode)
@@ -535,4 +626,4 @@ RegisterConsoleCommandHandler("tcar", function(_, params)
     return true
 end)
 os.remove(LOG)
-log("загружен v5 (призрак машины + полоска, поиск по NetworkID) (лог: " .. LOG .. "): /tcar <id> | off | car real|box|off | line on|off | occ off|on | swap | col | dump | cars")
+log("загружен v6 (призрак машины + полоска, поиск по NetworkID) (лог: " .. LOG .. "): /tcar <id> | off | car real|box|off | line on|off | occ off|on | far on|off | swap | col | dump | cars")

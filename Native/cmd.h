@@ -57,6 +57,7 @@ static int ahk_cmd_allowed(const char *cmd)
     if (!strcmp(a, "car"))  return !strcmp(b, "real") || !strcmp(b, "box") || !strcmp(b, "off");
     if (!strcmp(a, "line")) return !strcmp(b, "on") || !strcmp(b, "off");
     if (!strcmp(a, "occ"))  return !strcmp(b, "on") || !strcmp(b, "off");
+    if (!strcmp(a, "far"))  return !strcmp(b, "on") || !strcmp(b, "off");
     return 0;
 }
 #endif
