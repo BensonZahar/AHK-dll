@@ -1,0 +1,5 @@
+Native/AHK.dll
+*.obj
+*.res
+*.lib
+*.exp
