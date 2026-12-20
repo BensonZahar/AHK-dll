@@ -165,7 +165,8 @@ static DWORD WINAPI worker(LPVOID unused)
 {
     wchar_t exe[MAX_PATH], win64[MAX_PATH], a[MAX_PATH + 64], b[MAX_PATH + 64], dir[MAX_PATH + 64], mods[MAX_PATH + 64];
     wchar_t *slash;
-    int existing;
+    int existing, i;
+    HMODULE m;
     (void)unused;
     if (!GetModuleFileNameW(NULL, exe, MAX_PATH)) return 0;
     slash = wcsrchr(exe, L'\\');
@@ -176,21 +177,24 @@ static DWORD WINAPI worker(LPVOID unused)
     _snwprintf(a, MAX_PATH + 63, L"%ls\\ue4ss\\UE4SS.dll", win64);
     _snwprintf(b, MAX_PATH + 63, L"%ls\\UE4SS.dll", win64);
     a[MAX_PATH + 63] = b[MAX_PATH + 63] = 0;
-    existing = file_exists(a) || file_exists(b) || GetModuleHandleW(L"UE4SS.dll") != NULL;
+    existing = file_exists(a) || file_exists(b);
+    m = GetModuleHandleW(L"UE4SS.dll");
+    if (!m && existing) {
+        /* UE4SS.dll лежит на диске — но грузится ли он в игру? Без прокси-загрузчика (dwmapi.dll и т.п.) он мёртвый груз.
+           Ждём до 6 с: если так и не загрузился — берём встроенный (режим A), а не ждём зря. */
+        for (i = 0; i < 60 && !(m = GetModuleHandleW(L"UE4SS.dll")); i++) Sleep(100);
+        if (!m) alog("UE4SS.dll лежит на диске, но в игру не загружается (нет загрузчика) — беру встроенный");
+    }
 
-    if (existing) {
-        /* режим B: ждём загрузки уже установленного UE4SS и подкладываем ему TestCar */
-        HMODULE m = NULL;
-        int i;
-        for (i = 0; i < 80 && !(m = GetModuleHandleW(L"UE4SS.dll")); i++) Sleep(250);
-        if (!m) { alog("режим B: UE4SS не загрузился за 20 с — TestCar не разложен"); return 0; }
+    if (m) {
+        /* режим B: UE4SS уже работает в игре — подкладываем ему TestCar */
         if (!GetModuleFileNameW(m, dir, MAX_PATH)) return 0;
         slash = wcsrchr(dir, L'\\');
         if (!slash) return 0;
         *slash = 0;
         _snwprintf(mods, MAX_PATH + 63, L"%ls\\Mods", dir);
         mods[MAX_PATH + 63] = 0;
-        alog("режим B: найден UE4SS в %ls", dir);
+        alog("режим B: найден работающий UE4SS в %ls", dir);
         if (deploy_testcar(mods)) alog("TestCar разложен в %ls (перезапустите игру, если UE4SS уже просканировал Mods)", mods);
         return 0;
     }
