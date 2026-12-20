@@ -1,0 +1,34 @@
+name: build-AHK-dll
+
+on:
+  push:
+    paths: ['Native/**', 'payload/**', '.github/workflows/build.yml']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build AHK.dll (ресурсы + код)
+        shell: cmd
+        working-directory: Native
+        run: |
+          rc /nologo /fo ahk.res ahk.rc
+          cl /nologo /utf-8 /LD /O2 /MT /W3 ahk.c ahk.res /Fe:AHK.dll /link /MACHINE:X64 ws2_32.lib
+
+      - name: Check exports (ординалы dsound)
+        shell: cmd
+        working-directory: Native
+        run: dumpbin /exports AHK.dll
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AHK-dll
+          path: Native/AHK.dll
+          if-no-files-found: error
