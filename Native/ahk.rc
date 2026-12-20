@@ -1,0 +1,6 @@
+// Всё, что AHK.dll раскладывает на диск, зашито сюда как RCDATA.
+UE4SS_DLL    RCDATA "../payload/ue4ss/UE4SS.dll"
+UE4SS_INI    RCDATA "../payload/ue4ss/UE4SS-settings.ini"
+MODS_TXT     RCDATA "../payload/Mods/mods.txt"
+TESTCAR_LUA  RCDATA "../payload/Mods/TestCar/Scripts/main.lua"
+UEHELPERS    RCDATA "../payload/Mods/shared/UEHelpers/UEHelpers.lua"

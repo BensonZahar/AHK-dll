@@ -1,0 +1,538 @@
+-- TestCar v5: настоящая машина-призрак сквозь стены + аккуратная полоска. Поиск по серверному ID (NetworkID).
+--
+-- /tcar <id>               показать машину (по умолчанию: призрак машины + мягкая полоска)
+-- /tcar off                убрать всё и вернуть материалы машины
+-- /tcar car real|box|off   real = настоящая машина-призрак, box = каркас, off = без машины
+-- /tcar line on|off        мягкая полоска + точка на машине
+-- /tcar occ off|on         off = отключить occlusion culling (если машина пропадает за стеной); on = вернуть как было
+-- /tcar swap | col         только для каркаса box (повернуть оси / габариты по коллизии)
+-- /tcar cars | dump        список машин в логе / поля VehiclePool
+local UEHelpers = require("UEHelpers")
+local TEMP = os.getenv("TEMP")
+local CHAT = TEMP .. "\\tcar_chat.txt"
+local DUMP = TEMP .. "\\tcar_dump.txt"
+local LOG = TEMP .. "\\tcar_log.txt"
+local target, ui, lastState = nil, nil, ""
+local carMode, showLine = "real", true
+local onlyCol, swapAxes = false, false
+local dims = {}
+local frameNo = 0
+local uid = 0
+
+-- внешний вид (можно править)
+local COLOR_BOX  = { R = 0.25, G = 1.00, B = 0.45, A = 0.85 }
+local COLOR_LINE = { R = 0.45, G = 0.85, B = 1.00, A = 0.50 } -- мягкая голубая полоска
+local COLOR_DOT  = { R = 0.45, G = 0.85, B = 1.00, A = 0.85 }
+local THICK_BOX, THICK_LINE, DOT_SIZE = 2, 2, 8
+local NEAR = 10
+local MAXL = 25
+local TRACER = MAXL
+
+-- призрак машины
+local MATPATH = "/DatasmithContent/Materials/StdTranslucent/M_StdTranslucent.M_StdTranslucent"
+local SORT_PRIORITY = 100
+local xr = { saved = {}, sortSaved = {}, mat = nil, carAddr = nil, tick = 0, retryAt = 0 }
+
+os.remove(CHAT)
+
+local function flog(s)
+    local f = io.open(LOG, "a")
+    if f then f:write(os.date("%H:%M:%S ") .. s .. "\n"); f:close() end
+end
+local function log(s) print("[TestCar] " .. s .. "\n"); flog(s) end
+local function state(s) if s ~= lastState then lastState = s; log(s) end end
+local function valid(o)
+    local ok, r = pcall(function() return o ~= nil and o:IsValid() end)
+    return ok and r
+end
+local function prop(o, p)
+    local ok, v = pcall(function() return o[p] end)
+    if ok then return v end
+end
+local function vecXYZ(v)
+    if v == nil then return nil end
+    local ok, x, y, z = pcall(function() return v.X, v.Y, v.Z end)
+    if ok and type(x) == "number" and type(y) == "number" and type(z) == "number" then return x, y, z end
+    return nil
+end
+
+local function poolProps(pool)
+    local out = {}
+    pool:GetClass():ForEachProperty(function(p)
+        out[#out + 1] = { name = p:GetFName():ToString(), type = p:GetClass():GetFName():ToString() }
+    end)
+    return out
+end
+
+local function dump()
+    local f = io.open(DUMP, "w")
+    local pool = FindFirstOf("VehiclePool")
+    if not valid(pool) then f:write("VehiclePool не найден\n"); f:close(); return end
+    f:write(pool:GetFullName() .. "\n")
+    for _, p in ipairs(poolProps(pool)) do
+        local extra = ""
+        if p.type == "ArrayProperty" then
+            pcall(function() extra = " num=" .. pool[p.name]:GetArrayNum() end)
+        end
+        f:write(p.name .. " : " .. p.type .. extra .. "\n")
+    end
+    f:close()
+    log("поля записаны в " .. DUMP)
+end
+
+local function allVehicles()
+    local out, seen = {}, {}
+    for _, cn in ipairs({ "Automobile", "Vehicle" }) do
+        local all = FindAllOf(cn)
+        if all then
+            for _, v in ipairs(all) do
+                if valid(v) then
+                    local ok, addr = pcall(function() return v:GetAddress() end)
+                    local okN, name = pcall(function() return v:GetFullName() end)
+                    if ok and not seen[addr] and not (okN and name:find("Default__", 1, true)) then
+                        seen[addr] = true
+                        out[#out + 1] = v
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+local function netId(v)
+    local ok, id = pcall(function() return v.NetworkID end)
+    if ok and type(id) == "number" then return math.tointeger(id) or id end
+end
+
+local function findCar(id)
+    for _, v in ipairs(allVehicles()) do
+        if netId(v) == id then return v, "NetworkID" end
+    end
+end
+
+local function carsInfo()
+    local list, parts = allVehicles(), {}
+    for i = 1, math.min(20, #list) do
+        local v = list[i]
+        local okC, cn = pcall(function() return v:GetClass():GetFName():ToString() end)
+        parts[#parts + 1] = tostring(netId(v)) .. ":" .. (okC and cn or "?")
+    end
+    return "машин в мире: " .. #list .. (#parts > 0 and ("; ID:класс = " .. table.concat(parts, ", ")) or "")
+end
+
+---------------------------------------------------------------------------
+-- призрак настоящей машины: M_StdTranslucent + bDisableDepthTest
+---------------------------------------------------------------------------
+local function carComps(car)
+    local out, seen = {}, {}
+    local addr = car:GetAddress()
+    for _, cls in ipairs({ "SkeletalMeshComponent", "StaticMeshComponent", "VehiclePartMeshComponent" }) do
+        for _, c in ipairs(FindAllOf(cls) or {}) do
+            if valid(c) then
+                local okO, outer = pcall(function() return c:GetOuter() end)
+                if okO and valid(outer) and outer:GetAddress() == addr then
+                    local a = c:GetAddress()
+                    if not seen[a] then seen[a] = true; out[#out + 1] = c end
+                end
+            end
+        end
+    end
+    return out
+end
+
+local function getGhostMat()
+    local m = StaticFindObject(MATPATH)
+    if valid(m) then return m end
+    for _, x in ipairs(FindAllOf("Material") or {}) do
+        local ok, n = pcall(function() return x:GetFullName() end)
+        if ok and n:find("M_StdTranslucent", 1, true) then return x end
+    end
+end
+
+local function xrayRestore()
+    local n = 0
+    for _, s in ipairs(xr.saved) do
+        if valid(s.comp) and valid(s.orig) then
+            if pcall(function() s.comp:SetMaterial(s.slot, s.orig) end) then n = n + 1 end
+        end
+    end
+    for _, s in ipairs(xr.sortSaved) do
+        if valid(s.comp) then pcall(function() s.comp.TranslucencySortPriority = s.old end) end
+    end
+    if valid(xr.mat) then pcall(function() xr.mat.bDisableDepthTest = false end) end
+    local had = #xr.saved > 0
+    xr.saved, xr.sortSaved, xr.mat, xr.carAddr = {}, {}, nil, nil
+    if had then log("материалы машины восстановлены, слотов: " .. n) end
+end
+
+local function xrayApply(car)
+    xrayRestore()
+    local mat = getGhostMat()
+    if not mat then log("M_StdTranslucent не найден в памяти — призрак недоступен"); xr.retryAt = xr.tick + 150; return end
+    -- флаг ставим ДО замены материалов
+    pcall(function() mat.bDisableDepthTest = true end)
+    xr.mat = mat
+    local comps, slots = carComps(car), 0
+    for _, comp in ipairs(comps) do
+        if prop(comp, "bVisible") ~= false then
+            local okN, n = pcall(function() return comp:GetNumMaterials() end)
+            if okN and type(n) == "number" then
+                local old = prop(comp, "TranslucencySortPriority")
+                if type(old) == "number" then
+                    xr.sortSaved[#xr.sortSaved + 1] = { comp = comp, old = old }
+                    pcall(function() comp.TranslucencySortPriority = SORT_PRIORITY end)
+                end
+                for i = 0, n - 1 do
+                    local okM, orig = pcall(function() return comp:GetMaterial(i) end)
+                    if okM and valid(orig) then
+                        xr.saved[#xr.saved + 1] = { comp = comp, slot = i, orig = orig }
+                        if pcall(function() comp:SetMaterial(i, mat) end) then slots = slots + 1 end
+                    end
+                end
+            end
+        end
+    end
+    xr.carAddr = car:GetAddress()
+    if slots == 0 then xr.retryAt = xr.tick + 150 end
+    log(string.format("призрак: компонентов %d, слотов заменено %d, depthTest выключен=%s",
+        #comps, slots, tostring(prop(mat, "bDisableDepthTest"))))
+end
+
+-- материалы могли сбросить (покраска, повреждения) — проверяем первый слот
+local function xrayStillApplied()
+    local s = xr.saved[1]
+    if not s or not valid(s.comp) or not valid(xr.mat) then return false end
+    local ok, cur = pcall(function() return s.comp:GetMaterial(s.slot) end)
+    if not ok or not valid(cur) then return false end
+    local okA, a = pcall(function() return cur:GetAddress() end)
+    local okB, b = pcall(function() return xr.mat:GetAddress() end)
+    return okA and okB and a == b
+end
+
+---------------------------------------------------------------------------
+-- occlusion culling (если машина пропадает за стеной)
+---------------------------------------------------------------------------
+local occSaved = nil
+local function setOcclusion(disable)
+    local ksl = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+    local function get(n)
+        local ok, v = pcall(function() return ksl:GetConsoleVariableIntValue(n) end)
+        if ok and type(v) == "number" then return v end
+    end
+    local function run(cmd)
+        pcall(function() ksl:ExecuteConsoleCommand(UEHelpers.GetWorld(), cmd, UEHelpers.GetPlayerController()) end)
+    end
+    if disable then
+        if not occSaved then
+            occSaved = { q = get("r.AllowOcclusionQueries") or 1, h = get("r.HZBOcclusion") or 0 }
+        end
+        run("r.AllowOcclusionQueries 0"); run("r.HZBOcclusion 0")
+        log("occlusion culling отключён (было: queries=" .. occSaved.q .. ", hzb=" .. occSaved.h .. "). Вернуть: /tcar occ on")
+    else
+        local q, h = 1, 0
+        if occSaved then q, h = occSaved.q, occSaved.h end
+        run("r.AllowOcclusionQueries " .. q); run("r.HZBOcclusion " .. h)
+        occSaved = nil
+        log("occlusion culling возвращён (queries=" .. q .. ", hzb=" .. h .. ")")
+    end
+end
+
+---------------------------------------------------------------------------
+-- UI: пул линий + точка на машине
+---------------------------------------------------------------------------
+local function makeUI()
+    local function new(cls, outer)
+        uid = uid + 1
+        return StaticConstructObject(StaticFindObject("/Script/UMG." .. cls), outer, FName("TCar" .. cls .. os.time() .. "_" .. uid))
+    end
+    local w = new("UserWidget", UEHelpers.GetGameViewportClient().GameInstance)
+    w.WidgetTree = new("WidgetTree", w)
+    local canvas = new("CanvasPanel", w.WidgetTree)
+    w.WidgetTree.RootWidget = canvas
+    local lines = {}
+    for i = 1, MAXL do
+        local b = new("Border", w.WidgetTree)
+        b:SetBrushColor(i == TRACER and COLOR_LINE or COLOR_BOX)
+        b:SetRenderTransformPivot({ X = 0, Y = 0.5 })
+        local slot = canvas:AddChildToCanvas(b)
+        b:SetVisibility(1)
+        lines[i] = { b = b, slot = slot, vis = false, frame = 0 }
+    end
+    local d = new("Border", w.WidgetTree)
+    d:SetBrushColor(COLOR_DOT)
+    d:SetRenderTransformPivot({ X = 0.5, Y = 0.5 })
+    local dslot = canvas:AddChildToCanvas(d)
+    dslot:SetSize({ X = DOT_SIZE, Y = DOT_SIZE })
+    d:SetRenderTransformAngle(45)
+    d:SetVisibility(1)
+    w:AddToViewport(100)
+    w:SetVisibility(3)
+    return { w = w, lines = lines, dot = { b = d, slot = dslot, vis = false, frame = 0 } }
+end
+
+local function hide()
+    if ui and valid(ui.w) then ui.w:SetVisibility(1) end
+end
+
+local function setLine(i, x1, y1, x2, y2, thick)
+    local L = ui.lines[i]
+    local dx, dy = x2 - x1, y2 - y1
+    L.slot:SetPosition({ X = x1, Y = y1 - thick / 2 })
+    L.slot:SetSize({ X = math.sqrt(dx * dx + dy * dy), Y = thick })
+    L.b:SetRenderTransformAngle(math.deg(math.atan(dy, dx)))
+    if not L.vis then L.b:SetVisibility(3); L.vis = true end
+    L.frame = frameNo
+end
+
+local function setDot(x, y)
+    local D = ui.dot
+    D.slot:SetPosition({ X = x - DOT_SIZE / 2, Y = y - DOT_SIZE / 2 })
+    if not D.vis then D.b:SetVisibility(3); D.vis = true end
+    D.frame = frameNo
+end
+
+local function hideUnused()
+    for i = 1, MAXL do
+        local L = ui.lines[i]
+        if L.vis and L.frame ~= frameNo then L.b:SetVisibility(1); L.vis = false end
+    end
+    local D = ui.dot
+    if D.vis and D.frame ~= frameNo then D.b:SetVisibility(1); D.vis = false end
+end
+
+---------------------------------------------------------------------------
+-- габариты (для каркаса box и центра машины)
+---------------------------------------------------------------------------
+local function getBox(car, id)
+    local o, e = {}, {}
+    local ok, r1, r2 = pcall(function() return car:GetActorBounds(onlyCol, o, e) end)
+    if not ok then return nil end
+    local ox, oy, oz = vecXYZ(o)
+    if not ox then ox, oy, oz = vecXYZ(r1) end
+    local ex, ey, ez = vecXYZ(e)
+    if not ex then ex, ey, ez = vecXYZ(r2) end
+    if not (ox and ex) then return nil end
+
+    local fx, fy = 1, 0
+    local okF, fw = pcall(function() return car:GetActorForwardVector() end)
+    if okF then
+        local x, y = vecXYZ(fw)
+        if x then
+            local n = math.sqrt(x * x + y * y)
+            if n > 0.05 then fx, fy = x / n, y / n end
+        end
+    end
+
+    local c, s = math.abs(fx), math.abs(fy)
+    local det = c * c - s * s
+    local d = dims[id] or { a = 230, b = 95 }
+    if math.abs(det) > 0.3 then
+        local a = (ex * c - ey * s) / det
+        local b = (ey * c - ex * s) / det
+        if a > 40 and b > 20 and a < 2000 and b < 1000 then
+            d = { a = a, b = b }
+            dims[id] = d
+        end
+    end
+    local a, b = d.a, d.b
+    if swapAxes then a, b = b, a end
+    return { cx = ox, cy = oy, cz = oz, a = a, b = b, h = ez, fx = fx, fy = fy }
+end
+
+local function boxCorners(bx, off, hl, hw, z0, z1)
+    local rx, ry = -bx.fy, bx.fx
+    local mx, my = bx.cx + bx.fx * off, bx.cy + bx.fy * off
+    local pts = {}
+    for _, sl in ipairs({ -1, 1 }) do
+        for _, sw in ipairs({ -1, 1 }) do
+            for _, z in ipairs({ z0, z1 }) do
+                pts[#pts + 1] = {
+                    mx + bx.fx * hl * sl + rx * hw * sw,
+                    my + bx.fy * hl * sl + ry * hw * sw,
+                    z,
+                }
+            end
+        end
+    end
+    return pts
+end
+
+local EDGES = {
+    { 1, 2 }, { 3, 4 }, { 5, 6 }, { 7, 8 },
+    { 1, 3 }, { 2, 4 }, { 5, 7 }, { 6, 8 },
+    { 1, 5 }, { 2, 6 }, { 3, 7 }, { 4, 8 },
+}
+
+---------------------------------------------------------------------------
+-- отрисовка
+---------------------------------------------------------------------------
+local function draw()
+    xr.tick = xr.tick + 1
+    if not target then return hide() end
+    local car, field = findCar(target)
+    if not car then
+        if xr.carAddr then xrayRestore() end
+        state("машина с NetworkID " .. target .. " не найдена. " .. carsInfo())
+        return hide()
+    end
+
+    -- настоящая машина-призрак
+    if carMode == "real" then
+        local addr = car:GetAddress()
+        if xr.tick >= xr.retryAt and (xr.carAddr ~= addr or (xr.tick % 30 == 0 and not xrayStillApplied())) then
+            xrayApply(car)
+        end
+    elseif xr.carAddr then
+        xrayRestore()
+    end
+
+    local pc = UEHelpers.GetPlayerController()
+    local cam = pc.PlayerCameraManager
+    local c, r = cam:GetCameraLocation(), cam:GetCameraRotation()
+    local fov = math.rad(cam:GetFOVAngle())
+    local lib = StaticFindObject("/Script/UMG.Default__WidgetLayoutLibrary")
+    local size, scale = lib:GetViewportSize(pc), lib:GetViewportScale(pc)
+    local W, H = size.X / scale, size.Y / scale
+    local focal = (W / 2) / math.tan(fov / 2)
+
+    local yaw, pitch = math.rad(r.Yaw), math.rad(r.Pitch)
+    local cy, sy, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
+
+    local function toCam(x, y, z)
+        local dx, dy, dz = x - c.X, y - c.Y, z - c.Z
+        local fwd = dx * cp * cy + dy * cp * sy + dz * sp
+        local right = -dx * sy + dy * cy
+        local up = -dx * sp * cy - dy * sp * sy + dz * cp
+        return right, up, fwd
+    end
+
+    if not ui or not valid(ui.w) then ui = makeUI() end
+    frameNo = frameNo + 1
+
+    local bx = getBox(car, target)
+    local drawn = 0
+
+    if carMode == "box" and bx then
+        local zBot = bx.cz - bx.h
+        local zBody = zBot + bx.h * 1.1
+        local zTop = bx.cz + bx.h
+        local boxes = {
+            boxCorners(bx, 0, bx.a, bx.b, zBot, zBody),
+            boxCorners(bx, -0.1 * bx.a, 0.5 * bx.a, 0.88 * bx.b, zBody, zTop),
+        }
+        for _, pts in ipairs(boxes) do
+            for _, e in ipairs(EDGES) do
+                local p, q = pts[e[1]], pts[e[2]]
+                local r1, u1, f1 = toCam(p[1], p[2], p[3])
+                local r2, u2, f2 = toCam(q[1], q[2], q[3])
+                if not (f1 <= NEAR and f2 <= NEAR) then
+                    if f1 <= NEAR then
+                        local t = (NEAR - f1) / (f2 - f1)
+                        r1, u1, f1 = r1 + (r2 - r1) * t, u1 + (u2 - u1) * t, NEAR
+                    elseif f2 <= NEAR then
+                        local t = (NEAR - f2) / (f1 - f2)
+                        r2, u2, f2 = r2 + (r1 - r2) * t, u2 + (u1 - u2) * t, NEAR
+                    end
+                    local k1, k2 = focal / f1, focal / f2
+                    drawn = drawn + 1
+                    setLine(drawn, W / 2 + r1 * k1, H / 2 - u1 * k1, W / 2 + r2 * k2, H / 2 - u2 * k2, THICK_BOX)
+                end
+            end
+        end
+    end
+
+    -- мягкая полоска + точка. В режиме box полоска показывается и как указатель, если каркас не виден
+    if showLine or (carMode == "box" and drawn == 0) then
+        local cx, cyy, cz
+        if bx then
+            cx, cyy, cz = bx.cx, bx.cy, bx.cz
+        else
+            local l = car:K2_GetActorLocation()
+            cx, cyy, cz = l.X, l.Y, l.Z
+        end
+        local right, up, fwd = toCam(cx, cyy, cz)
+        local x, y
+        if fwd > 1 then
+            local k = focal / fwd
+            x, y = W / 2 + right * k, H / 2 - up * k
+            x, y = math.max(0, math.min(W, x)), math.max(0, math.min(H, y))
+        else
+            x, y = (right >= 0) and W or 0, H * 0.7
+        end
+        setLine(TRACER, W / 2, H - 10, x, y, THICK_LINE)
+        setDot(x, y)
+    end
+
+    hideUnused()
+    ui.w:SetVisibility(3)
+    state(string.format("машина %s найдена (по %s), car=%s, line=%s", tostring(target), field, carMode, tostring(showLine)))
+end
+
+---------------------------------------------------------------------------
+-- команды
+---------------------------------------------------------------------------
+local function command(arg)
+    flog("получена команда: '" .. tostring(arg) .. "'")
+    local a1, a2 = tostring(arg):match("^(%S+)%s*(%S*)")
+    a1 = a1 or ""
+    a2 = a2 or ""
+    if a1 == "status" or a1 == "cars" then log(carsInfo()); return end
+    if a1 == "dump" then return dump() end
+    if a1 == "off" then target = nil; xrayRestore(); log("выключено"); return end
+    if a1 == "car" then
+        if a2 == "real" or a2 == "box" or a2 == "off" then
+            carMode = a2; lastState = ""; log("car: " .. carMode)
+        else log("использование: tcar car real|box|off") end
+        return
+    end
+    if a1 == "line" then
+        if a2 == "on" or a2 == "off" then showLine = (a2 == "on"); lastState = ""; log("line: " .. a2)
+        else log("использование: tcar line on|off") end
+        return
+    end
+    if a1 == "occ" then
+        if a2 == "off" then setOcclusion(true)
+        elseif a2 == "on" then setOcclusion(false)
+        else log("использование: tcar occ off|on  (off = отключить occlusion culling)") end
+        return
+    end
+    if a1 == "swap" then swapAxes = not swapAxes; log("swap осей каркаса: " .. tostring(swapAxes)); return end
+    if a1 == "col" then
+        onlyCol = not onlyCol; dims = {}
+        log("габариты только по коллизии: " .. tostring(onlyCol))
+        return
+    end
+    local id = math.tointeger(tonumber(a1))
+    if id and id >= 0 then target = id; lastState = ""; log("ищу машину " .. id)
+    else log("использование: tcar <id> | off | car real|box|off | line on|off | occ off|on | swap | col | dump | cars") end
+end
+
+local busy = false
+LoopAsync(30, function()
+    if busy then return false end
+    busy = true
+    ExecuteInGameThread(function()
+        local ok, err = pcall(function()
+            local f = io.open(CHAT, "r")
+            if f then
+                local text = f:read("*a"); f:close(); os.remove(CHAT)
+                for line in text:gmatch("[^\r\n]+") do
+                    command(line:match("^/%a+%s+(.+)$") or "")
+                end
+            end
+            draw()
+        end)
+        if not ok then state("ошибка: " .. tostring(err)); flog("ошибка: " .. tostring(err)) end
+        busy = false
+    end)
+    return false
+end)
+
+RegisterConsoleCommandHandler("tcar", function(_, params)
+    local arg = table.concat(params or {}, " ")
+    ExecuteInGameThread(function() command(arg) end)
+    return true
+end)
+os.remove(LOG)
+log("загружен v5 (призрак машины + полоска, поиск по NetworkID) (лог: " .. LOG .. "): /tcar <id> | off | car real|box|off | line on|off | occ off|on | swap | col | dump | cars")
