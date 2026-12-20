@@ -265,6 +265,16 @@ static void handle_client(SOCKET c)
     int n = recv(c, req, sizeof(req) - 1, 0);
     if (n <= 0) return;
     req[n] = 0;
+    {
+        static volatile LONG logged = 0;
+        if (InterlockedIncrement(&logged) <= 40) {
+            char first[80];
+            int k = 0;
+            while (k < 79 && req[k] && req[k] != '\r' && req[k] != '\n') { first[k] = req[k]; k++; }
+            first[k] = 0;
+            alog("HTTP запрос: %s", first);
+        }
+    }
     if (!strncmp(req, "OPTIONS ", 8)) { reply(c, "204 No Content", ""); return; }
     if (strncmp(req, "GET ", 4)) { reply(c, "405 Method Not Allowed", "no"); return; }
     if (!strncmp(req + 4, "/ping", 5)) { reply(c, "200 OK", "ahk"); return; }
@@ -277,6 +287,16 @@ static void handle_client(SOCKET c)
         return;
     }
     reply(c, "404 Not Found", "no");
+}
+
+static DWORD WINAPI client_thread(LPVOID p)
+{
+    SOCKET c = (SOCKET)(UINT_PTR)p;
+    DWORD to = 1500;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof(to));
+    handle_client(c);
+    closesocket(c);
+    return 0;
 }
 
 static DWORD WINAPI http_thread(LPVOID unused)
@@ -296,17 +316,15 @@ static DWORD WINAPI http_thread(LPVOID unused)
         a.sin_port = htons((u_short)port);
         if (bind(s, (struct sockaddr *)&a, sizeof(a)) == 0) bound = port;
     }
-    if (!bound || listen(s, 4) != 0) { alog("HTTP: не удалось занять порт 17781-17790"); closesocket(s); return 0; }
+    if (!bound || listen(s, 16) != 0) { alog("HTTP: не удалось занять порт 17781-17790"); closesocket(s); return 0; }
     alog("HTTP-канал команд: 127.0.0.1:%d", bound);
     for (;;) {
         SOCKET c = accept(s, NULL, NULL);
         if (c == INVALID_SOCKET) { Sleep(200); continue; }
         {
-            DWORD to = 1000;
-            setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&to, sizeof(to));
+            HANDLE t = CreateThread(NULL, 0, client_thread, (LPVOID)(UINT_PTR)c, 0, NULL);
+            if (t) CloseHandle(t); else closesocket(c);
         }
-        handle_client(c);
-        closesocket(c);
     }
     return 0;
 }
