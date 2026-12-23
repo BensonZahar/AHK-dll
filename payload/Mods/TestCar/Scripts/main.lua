@@ -620,10 +620,5 @@ LoopAsync(30, function()
     return false
 end)
 
-RegisterConsoleCommandHandler("tcar", function(_, params)
-    local arg = table.concat(params or {}, " ")
-    ExecuteInGameThread(function() command(arg) end)
-    return true
-end)
 os.remove(LOG)
-log("загружен v6 (призрак машины + полоска, поиск по NetworkID) (лог: " .. LOG .. "): /tcar <id> | off | car real|box|off | line on|off | occ off|on | far on|off | swap | col | dump | cars")
+log("загружен v7 (призрак машины + полоска, поиск по NetworkID) (лог: " .. LOG .. "): /tcar <id> | off | car real|box|off | line on|off | occ off|on | far on|off | swap | col | dump | cars")
