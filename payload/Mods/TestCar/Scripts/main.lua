@@ -2,7 +2,7 @@
 -- v6: указатель за краем экрана идёт по настоящему направлению; если машина выгрузилась/в пуле — оранжевая полоска на
 --     последнюю известную позицию; /tcar far on|off — дальняя прорисовка; в %TEMP%\tcar_log.txt раз в ~3 с пишется позиция.
 --
--- /tcar <id>               показать машину (по умолчанию: призрак машины + мягкая полоска)
+-- /tcar <type>             показать ближайшую машину этого типа (по умолчанию: призрак машины + мягкая полоска)
 -- /tcar off                убрать всё и вернуть материалы машины
 -- /tcar car real|box|off   real = настоящая машина-призрак, box = каркас, off = без машины
 -- /tcar line on|off        мягкая полоска + точка на машине
@@ -20,6 +20,7 @@ local carMode, showLine = "real", true
 local onlyCol, swapAxes = false, false
 local dims = {}
 local frameNo = 0
+local dumpedFor = nil
 local uid = 0
 
 -- внешний вид (можно править)
@@ -62,43 +63,16 @@ local function vecXYZ(v)
     return nil
 end
 
-local function poolProps(pool)
-    local out = {}
-    pool:GetClass():ForEachProperty(function(p)
-        out[#out + 1] = { name = p:GetFName():ToString(), type = p:GetClass():GetFName():ToString() }
-    end)
-    return out
-end
-
-local function dump()
-    local f = io.open(DUMP, "w")
-    local pool = FindFirstOf("VehiclePool")
-    if not valid(pool) then f:write("VehiclePool не найден\n"); f:close(); return end
-    f:write(pool:GetFullName() .. "\n")
-    for _, p in ipairs(poolProps(pool)) do
-        local extra = ""
-        if p.type == "ArrayProperty" then
-            pcall(function() extra = " num=" .. pool[p.name]:GetArrayNum() end)
-        end
-        f:write(p.name .. " : " .. p.type .. extra .. "\n")
-    end
-    f:close()
-    log("поля записаны в " .. DUMP)
-end
-
 local function allVehicles()
     local out, seen = {}, {}
     for _, cn in ipairs({ "Automobile", "Vehicle" }) do
-        local all = FindAllOf(cn)
-        if all then
-            for _, v in ipairs(all) do
-                if valid(v) then
-                    local ok, addr = pcall(function() return v:GetAddress() end)
-                    local okN, name = pcall(function() return v:GetFullName() end)
-                    if ok and not seen[addr] and not (okN and name:find("Default__", 1, true)) then
-                        seen[addr] = true
-                        out[#out + 1] = v
-                    end
+        for _, v in ipairs(FindAllOf(cn) or {}) do
+            if valid(v) then
+                local ok, addr = pcall(function() return v:GetAddress() end)
+                local okN, name = pcall(function() return v:GetFullName() end)
+                if ok and not seen[addr] and not (okN and name:find("Default__", 1, true)) then
+                    seen[addr] = true
+                    out[#out + 1] = v
                 end
             end
         end
@@ -111,20 +85,139 @@ local function netId(v)
     if ok and type(id) == "number" then return math.tointeger(id) or id end
 end
 
-local function findCar(id)
-    for _, v in ipairs(allVehicles()) do
-        if netId(v) == id then return v, "NetworkID" end
+---------------------------------------------------------------------------
+-- тип (модель) машины
+---------------------------------------------------------------------------
+-- свойства объекта вместе с родительскими классами (без базовых классов движка)
+local STOP = { Object = true, Actor = true, Pawn = true, DataAsset = true, PrimaryDataAsset = true }
+local function allProps(obj)
+    local out = {}
+    pcall(function()
+        local cls = obj:GetClass()
+        while valid(cls) and not STOP[cls:GetFName():ToString()] do
+            cls:ForEachProperty(function(p)
+                out[#out + 1] = { name = p:GetFName():ToString(), type = p:GetClass():GetFName():ToString() }
+            end)
+            cls = cls:GetSuperStruct()
+        end
+    end)
+    return out
+end
+
+local TYPE_NAMES = { modelid = true, model = true, typeid = true, vehiclemodel = true, vehicletypeid = true, id = true }
+local NUMERIC = { IntProperty = true, UInt16Property = true, Int16Property = true, UInt32Property = true, ByteProperty = true }
+local fieldByClass = {} -- класс -> имя поля с номером типа или false
+
+local function numberField(obj)
+    local ok, cn = pcall(function() return obj:GetClass():GetFullName() end)
+    if not ok then return nil end
+    local f = fieldByClass[cn]
+    if f == nil then
+        f = false
+        for _, p in ipairs(allProps(obj)) do
+            if NUMERIC[p.type] and TYPE_NAMES[p.name:lower()] then f = p.name; break end
+        end
+        fieldByClass[cn] = f
     end
+    if f then
+        local v = prop(obj, f)
+        if type(v) == "number" then return math.tointeger(v), f end
+    end
+end
+
+local function cfgName(car)
+    local cfg = prop(car, "Config")
+    if valid(cfg) then
+        local ok, n = pcall(function() return cfg:GetFName():ToString() end)
+        if ok then return n, cfg end
+    end
+end
+
+-- номер типа и откуда он взят
+local function typeOf(car)
+    local t, f = numberField(car)
+    if t then return t, "машина." .. f end
+    local name, cfg = cfgName(car)
+    if not name then return nil end
+    t, f = numberField(cfg)
+    if t then return t, "Config." .. f end
+    local digits = name:match("^(%d+)$") or name:match("_(%d%d%d+)$")
+    if digits then return math.tointeger(tonumber(digits)), "имя Config " .. name end
 end
 
 local function carsInfo()
     local list, parts = allVehicles(), {}
-    for i = 1, math.min(20, #list) do
+    for i = 1, math.min(30, #list) do
         local v = list[i]
-        local okC, cn = pcall(function() return v:GetClass():GetFName():ToString() end)
-        parts[#parts + 1] = tostring(netId(v)) .. ":" .. (okC and cn or "?")
+        parts[#parts + 1] = string.format("[net=%s type=%s cfg=%s]", tostring(netId(v)), tostring((typeOf(v))), tostring((cfgName(v))))
     end
-    return "машин в мире: " .. #list .. (#parts > 0 and ("; ID:класс = " .. table.concat(parts, ", ")) or "")
+    return "машин в мире: " .. #list .. " " .. table.concat(parts, " ")
+end
+
+-- читаем только простые типы, чтобы дамп не уронил игру
+local SIMPLE = { IntProperty = true, UInt16Property = true, Int16Property = true, UInt32Property = true, Int64Property = true,
+    ByteProperty = true, EnumProperty = true, FloatProperty = true, DoubleProperty = true, BoolProperty = true }
+
+local function dumpObject(f, title, obj)
+    if not valid(obj) then f:write("  " .. title .. ": нет\n"); return end
+    local ok, full = pcall(function() return obj:GetFullName() end)
+    f:write("  " .. title .. ": " .. (ok and full or "?") .. "\n")
+    for _, p in ipairs(allProps(obj)) do
+        local value = ""
+        pcall(function()
+            if SIMPLE[p.type] then value = " = " .. tostring(obj[p.name])
+            elseif p.type == "NameProperty" or p.type == "StrProperty" or p.type == "TextProperty" then
+                value = " = " .. obj[p.name]:ToString()
+            elseif p.type == "ObjectProperty" then
+                local o = obj[p.name]
+                if valid(o) then value = " = " .. o:GetFullName() end
+            end
+        end)
+        f:write("    " .. p.name .. " : " .. p.type .. value .. "\n")
+    end
+end
+
+local function dump()
+    local f = io.open(DUMP, "w")
+    local list = allVehicles()
+    f:write("машин в мире: " .. #list .. "\n")
+    for i = 1, math.min(6, #list) do
+        local v = list[i]
+        f:write("\n== машина " .. i .. " net=" .. tostring(netId(v)) .. " ==\n")
+        dumpObject(f, "актор", v)
+        dumpObject(f, "Config", prop(v, "Config"))
+    end
+    dumpObject(f, "VehiclePool", FindFirstOf("VehiclePool"))
+    f:close()
+    log("дамп записан в " .. DUMP)
+end
+
+-- ближайшая к камере машина нужного типа (своя не считается)
+local pickAddr, foundCount = nil, 0
+local function findCar(want)
+    local pc = UEHelpers.GetPlayerController()
+    local cam = pc.PlayerCameraManager:GetCameraLocation()
+    local myAddr
+    pcall(function() myAddr = pc.Pawn.Vehicle:GetAddress() end)
+    local best, bestD, cur, curD, source
+    foundCount = 0
+    for _, v in ipairs(allVehicles()) do
+        local t, src = typeOf(v)
+        if t == want and prop(v, "bHidden") ~= true and v:GetAddress() ~= myAddr then
+            local ok, x, y, z = pcall(function() return vecXYZ(v:K2_GetActorLocation()) end)
+            if ok and x and math.abs(x) + math.abs(y) + math.abs(z) >= 1 and z > -20000 then
+                local d = math.sqrt((x - cam.X) ^ 2 + (y - cam.Y) ^ 2 + (z - cam.Z) ^ 2)
+                foundCount = foundCount + 1
+                source = src
+                if not bestD or d < bestD then best, bestD = v, d end
+                if v:GetAddress() == pickAddr then cur, curD = v, d end
+            end
+        end
+    end
+    -- не прыгаем между машинами: меняем цель, только если другая ближе на 10 м
+    if cur and curD <= bestD + 1000 then best = cur end
+    pickAddr = best and best:GetAddress() or nil
+    return best, source
 end
 
 ---------------------------------------------------------------------------
@@ -462,7 +555,7 @@ end
 local function draw()
     xr.tick = xr.tick + 1
     if not target then return hide() end
-    local car, field = findCar(target)
+    local car, source = findCar(target)
 
     -- машина «есть», но позиция мусорная (актор в пуле / не прогружена) — считаем, что её нет
     local px, py, pz, junk
@@ -486,7 +579,8 @@ local function draw()
                 tostring(target), car and "в пуле (позиция недействительна)" or "не прогружена", os.time() - ls.t))
             return
         end
-        state("машина с NetworkID " .. target .. (car and " в пуле/не прогружена (позиция недействительна)" or (" не найдена. " .. carsInfo())))
+        state("машин типа " .. target .. " рядом нет")
+        if dumpedFor ~= target and #allVehicles() > 0 then dumpedFor = target; log(carsInfo()); dump() end
         return hide()
     end
 
@@ -552,7 +646,7 @@ local function draw()
 
     hideUnused()
     ui.w:SetVisibility(3)
-    state(string.format("машина %s найдена (по %s), car=%s, line=%s", tostring(target), field, carMode, tostring(showLine)))
+    state(string.format("тип %s: найдено %d, показана ближайшая net=%s (%s), car=%s, line=%s", tostring(target), foundCount, tostring(netId(car)), source, carMode, tostring(showLine)))
 end
 
 ---------------------------------------------------------------------------
@@ -565,7 +659,7 @@ local function command(arg)
     a2 = a2 or ""
     if a1 == "status" or a1 == "cars" then log(carsInfo()); return end
     if a1 == "dump" then return dump() end
-    if a1 == "off" then target = nil; lastSeen = {}; xrayRestore(); log("выключено"); return end
+    if a1 == "off" then target = nil; lastSeen = {}; pickAddr, dumpedFor = nil, nil; xrayRestore(); log("выключено"); return end
     if a1 == "far" then
         if a2 == "on" then setFar(true) elseif a2 == "off" then setFar(false)
         else log("использование: tcar far on|off") end
@@ -595,8 +689,8 @@ local function command(arg)
         return
     end
     local id = math.tointeger(tonumber(a1))
-    if id and id >= 0 then target = id; lastState = ""; log("ищу машину " .. id)
-    else log("использование: tcar <id> | off | car real|box|off | line on|off | occ off|on | swap | col | dump | cars") end
+    if id and id >= 0 then target = id; lastState = ""; pickAddr, dumpedFor = nil, nil; log("ищу машины типа " .. id)
+    else log("использование: tcar <type> | off | car real|box|off | line on|off | occ off|on | swap | col | dump | cars") end
 end
 
 local busy = false
@@ -621,4 +715,4 @@ LoopAsync(30, function()
 end)
 
 os.remove(LOG)
-log("загружен v7 (призрак машины + полоска, поиск по NetworkID) (лог: " .. LOG .. "): /tcar <id> | off | car real|box|off | line on|off | occ off|on | far on|off | swap | col | dump | cars")
+log("загружен v8 (призрак машины + полоска, поиск по типу машины) (лог: " .. LOG .. "): /tcar <type> | off | car real|box|off | line on|off | occ off|on | far on|off | swap | col | dump | cars")
