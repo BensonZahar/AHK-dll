@@ -1,7 +1,8 @@
--- TestCar v9: машина-призрак сквозь стены + полоска-указатель. Поиск по НОМЕРУ машины.
+-- TestCar v11: машина-призрак сквозь стены + полоска-указатель. Поиск по НОМЕРУ машины.
 --
 -- /tcar plate <номер>      показать машину с этим номером; регион можно дописать слитно (А123ВС или А123ВС77).
 --                          Пробелы, регистр и похожие буквы (рус./лат.) не важны
+-- /tcar nums on|off        номера текстом над всеми прогруженными машинами
 -- /tcar off                убрать всё и вернуть материалы машины
 -- /tcar car real|box|off   real = настоящая машина-призрак, box = каркас, off = без машины
 -- /tcar line on|off        мягкая полоска + точка на машине
@@ -304,53 +305,89 @@ local function getGhostMat()
     end
 end
 
+local function newObj(cls, outer)
+    uid = uid + 1
+    return StaticConstructObject(StaticFindObject("/Script/UMG." .. cls), outer, FName("TCar" .. cls .. os.time() .. "_" .. uid))
+end
+
+local function same(x, y)
+    local ok, r = pcall(function() return x:GetAddress() == y:GetAddress() end)
+    return ok and r
+end
+
+-- пока на машине призрак, родные материалы может удалить сборщик мусора UE: держим их в скрытом виджете
+local function keepAlive(list)
+    local w = newObj("UserWidget", UEHelpers.GetGameViewportClient().GameInstance)
+    w.WidgetTree = newObj("WidgetTree", w)
+    local canvas = newObj("CanvasPanel", w.WidgetTree)
+    w.WidgetTree.RootWidget = canvas
+    for _, s in ipairs(list) do
+        local b = newObj("Border", w.WidgetTree)
+        canvas:AddChildToCanvas(b)
+        b:SetBrushFromMaterial(s.orig)
+    end
+    w:SetVisibility(1)
+    w:AddToViewport(-100)
+    return w
+end
+
 local function xrayRestore()
-    local n = 0
+    local n, total = 0, #xr.saved
     for _, s in ipairs(xr.saved) do
-        if valid(s.comp) and valid(s.orig) then
-            if pcall(function() s.comp:SetMaterial(s.slot, s.orig) end) then n = n + 1 end
+        if valid(s.comp) then
+            local okC, cur = pcall(function() return s.comp:GetMaterial(s.slot) end)
+            -- слот, который игра уже сменила сама (покраска, повреждения), не трогаем
+            if okC and same(cur, xr.mat) then
+                local orig = nil -- если родной пропал, ставим материал меша, но не оставляем призрака
+                if valid(s.orig) then orig = s.orig end
+                if pcall(function() s.comp:SetMaterial(s.slot, orig) end) and orig then n = n + 1 end
+            end
         end
     end
     for _, s in ipairs(xr.sortSaved) do
-        if valid(s.comp) then pcall(function() s.comp.TranslucencySortPriority = s.old end) end
+        if valid(s.comp) then pcall(function() s.comp:SetTranslucentSortPriority(s.old) end) end
     end
-    if valid(xr.mat) then pcall(function() xr.mat.bDisableDepthTest = false end) end
-    local had = #xr.saved > 0
-    xr.saved, xr.sortSaved, xr.mat, xr.carAddr = {}, {}, nil, nil
-    if had then log("материалы машины восстановлены, слотов: " .. n) end
+    if valid(xr.mat) then pcall(function() xr.mat.bDisableDepthTest = xr.depthWas == true end) end
+    if valid(xr.keeper) then pcall(function() xr.keeper:RemoveFromParent() end) end
+    if total > 0 then log("материалы восстановлены: " .. n .. " из " .. total) end
+    xr.saved, xr.sortSaved, xr.mat, xr.carAddr, xr.keeper = {}, {}, nil, nil, nil
 end
 
 local function xrayApply(car)
     xrayRestore()
     local mat = getGhostMat()
     if not mat then log("M_StdTranslucent не найден в памяти — призрак недоступен"); xr.retryAt = xr.tick + 150; return end
-    -- флаг ставим ДО замены материалов
-    pcall(function() mat.bDisableDepthTest = true end)
-    xr.mat = mat
-    local comps, slots = carComps(car), 0
+    local comps, saved, sorts = carComps(car), {}, {}
     for _, comp in ipairs(comps) do
         if prop(comp, "bVisible") ~= false then
             local okN, n = pcall(function() return comp:GetNumMaterials() end)
             if okN and type(n) == "number" then
                 local old = prop(comp, "TranslucencySortPriority")
-                if type(old) == "number" then
-                    xr.sortSaved[#xr.sortSaved + 1] = { comp = comp, old = old }
-                    pcall(function() comp.TranslucencySortPriority = SORT_PRIORITY end)
-                end
+                if type(old) == "number" then sorts[#sorts + 1] = { comp = comp, old = old } end
                 for i = 0, n - 1 do
                     local okM, orig = pcall(function() return comp:GetMaterial(i) end)
                     if okM and valid(orig) then
-                        xr.saved[#xr.saved + 1] = { comp = comp, slot = i, orig = orig }
-                        if pcall(function() comp:SetMaterial(i, mat) end) then slots = slots + 1 end
+                        if same(orig, mat) then pcall(function() comp:SetMaterial(i, nil) end) -- остаток от прошлого раза
+                        else saved[#saved + 1] = { comp = comp, slot = i, orig = orig } end
                     end
                 end
             end
         end
     end
+    -- без сохранённых ссылок материалы не трогаем
+    local ok, keeper = pcall(keepAlive, saved)
+    if not ok then log("призрак отменён, материалы не сохранить: " .. tostring(keeper)); xr.retryAt = xr.tick + 150; return end
+    xr.keeper, xr.mat, xr.depthWas = keeper, mat, prop(mat, "bDisableDepthTest")
+    xr.saved, xr.sortSaved = saved, sorts
+    pcall(function() mat.bDisableDepthTest = true end) -- флаг ставим ДО замены материалов
+    for _, s in ipairs(sorts) do pcall(function() s.comp.TranslucencySortPriority = SORT_PRIORITY end) end
+    local slots = 0
+    for _, s in ipairs(saved) do
+        if pcall(function() s.comp:SetMaterial(s.slot, mat) end) then slots = slots + 1 end
+    end
     xr.carAddr = car:GetAddress()
     if slots == 0 then xr.retryAt = xr.tick + 150 end
-    log(string.format("призрак: компонентов %d, слотов заменено %d, depthTest выключен=%s",
-        #comps, slots, tostring(prop(mat, "bDisableDepthTest"))))
+    log(string.format("призрак: компонентов %d, слотов заменено %d", #comps, slots))
 end
 
 -- материалы могли сбросить (покраска, повреждения) — проверяем первый слот
@@ -384,8 +421,8 @@ local function setOcclusion(disable)
         run("r.AllowOcclusionQueries 0"); run("r.HZBOcclusion 0")
         log("occlusion culling отключён (было: queries=" .. occSaved.q .. ", hzb=" .. occSaved.h .. "). Вернуть: /tcar occ on")
     else
-        local q, h = 1, 0
-        if occSaved then q, h = occSaved.q, occSaved.h end
+        if not occSaved then return end
+        local q, h = occSaved.q, occSaved.h
         run("r.AllowOcclusionQueries " .. q); run("r.HZBOcclusion " .. h)
         occSaved = nil
         log("occlusion culling возвращён (queries=" .. q .. ", hzb=" .. h .. ")")
@@ -412,7 +449,8 @@ local function setFar(enable)
         run("r.ViewDistanceScale " .. FAR_SCALE)
         log("дальняя прорисовка включена: r.ViewDistanceScale " .. FAR_SCALE .. " (было " .. tostring(farSaved.v) .. "). Вернуть: /tcar far off")
     else
-        local v = farSaved and farSaved.v or 1
+        if not farSaved then return end
+        local v = farSaved.v
         run("r.ViewDistanceScale " .. v)
         farSaved = nil
         log("дальняя прорисовка возвращена: r.ViewDistanceScale " .. v)
@@ -423,10 +461,7 @@ end
 -- UI: пул линий + точка на машине
 ---------------------------------------------------------------------------
 local function makeUI()
-    local function new(cls, outer)
-        uid = uid + 1
-        return StaticConstructObject(StaticFindObject("/Script/UMG." .. cls), outer, FName("TCar" .. cls .. os.time() .. "_" .. uid))
-    end
+    local new = newObj
     local w = new("UserWidget", UEHelpers.GetGameViewportClient().GameInstance)
     w.WidgetTree = new("WidgetTree", w)
     local canvas = new("CanvasPanel", w.WidgetTree)
@@ -605,6 +640,81 @@ local function pointTo(ctx, x, y, z, isLast)
 end
 
 ---------------------------------------------------------------------------
+-- номера над всеми машинами (отдельно от поиска)
+---------------------------------------------------------------------------
+local showNums, tags = false, nil
+local nums = { list = {}, tick = 0 }
+
+local function makeTags()
+    local w = newObj("UserWidget", UEHelpers.GetGameViewportClient().GameInstance)
+    w.WidgetTree = newObj("WidgetTree", w)
+    local canvas = newObj("CanvasPanel", w.WidgetTree)
+    w.WidgetTree.RootWidget = canvas
+    w:AddToViewport(99)
+    return { w = w, canvas = canvas, list = {} }
+end
+
+local function newTag()
+    local t = newObj("TextBlock", tags.w.WidgetTree)
+    pcall(function() t.Font.Size = 14 end)
+    t:SetShadowOffset({ X = 1, Y = 1 })
+    t:SetShadowColorAndOpacity({ R = 0, G = 0, B = 0, A = 1 })
+    local slot = tags.canvas:AddChildToCanvas(t)
+    slot:SetAutoSize(true)
+    slot:SetAlignment({ X = 0.5, Y = 1 })
+    t:SetVisibility(1)
+    return { b = t, slot = slot, vis = false }
+end
+
+-- список машин и тексты обновляем раз в ~1 с, позиции каждый кадр
+local function refreshNums()
+    local mine
+    pcall(function() mine = UEHelpers.GetPlayerController().Pawn.Vehicle:GetAddress() end)
+    nums.list = {}
+    for _, v in ipairs(allVehicles()) do
+        local num, reg = plateOf(v)
+        if num and num ~= "" and v:GetAddress() ~= mine then
+            nums.list[#nums.list + 1] = { car = v, text = num .. " " .. (reg or "") }
+        end
+    end
+end
+
+local function drawNums()
+    if not showNums then
+        if tags and valid(tags.w) then tags.w:SetVisibility(1) end
+        return
+    end
+    if not tags or not valid(tags.w) then tags = makeTags(); nums.tick = 0 end
+    if nums.tick % 30 == 0 then refreshNums() end
+    nums.tick = nums.tick + 1
+    local ctx, used = cameraCtx(), 0
+    for _, e in ipairs(nums.list) do
+        if valid(e.car) and prop(e.car, "bHidden") ~= true then
+            local ok, x, y, z = pcall(function() return vecXYZ(e.car:K2_GetActorLocation()) end)
+            if ok and x and math.abs(x) + math.abs(y) + math.abs(z) >= 1 and z > -20000 then
+                local right, up, fwd = ctx.toCam(x, y, z + 130)
+                if fwd > NEAR then
+                    local sx, sy = ctx.W / 2 + right * ctx.focal / fwd, ctx.H / 2 - up * ctx.focal / fwd
+                    if sx >= 0 and sx <= ctx.W and sy >= 0 and sy <= ctx.H then
+                        used = used + 1
+                        local T = tags.list[used]
+                        if not T then T = newTag(); tags.list[used] = T end
+                        if T.text ~= e.text then T.b:SetText(FText(e.text)); T.text = e.text end
+                        T.slot:SetPosition({ X = sx, Y = sy })
+                        if not T.vis then T.b:SetVisibility(3); T.vis = true end
+                    end
+                end
+            end
+        end
+    end
+    for i = used + 1, #tags.list do
+        local T = tags.list[i]
+        if T.vis then T.b:SetVisibility(1); T.vis = false end
+    end
+    tags.w:SetVisibility(3)
+end
+
+---------------------------------------------------------------------------
 -- отрисовка
 ---------------------------------------------------------------------------
 local function draw()
@@ -715,6 +825,11 @@ local function command(arg)
     if a1 == "status" or a1 == "cars" then log(carsInfo()); return end
     if a1 == "dump" then return dump() end
     if a1 == "off" then target = nil; lastSeen = {}; pickAddr, dumpedFor = nil, nil; xrayRestore(); log("выключено"); return end
+    if a1 == "nums" then
+        if a2 == "on" or a2 == "off" then showNums = (a2 == "on"); nums.tick = 0; log("номера над машинами: " .. a2)
+        else log("использование: tcar nums on|off") end
+        return
+    end
     if a1 == "far" then
         if a2 == "on" then setFar(true) elseif a2 == "off" then setFar(false)
         else log("использование: tcar far on|off") end
@@ -761,6 +876,8 @@ LoopAsync(30, function()
                     command(line:match("^/%a+%s+(.+)$") or "")
                 end
             end
+            local okN, errN = pcall(drawNums)
+            if not okN then flog("ошибка номеров: " .. tostring(errN)) end
             draw()
         end)
         if not ok then state("ошибка: " .. tostring(err)); flog("ошибка: " .. tostring(err)) end
@@ -770,4 +887,4 @@ LoopAsync(30, function()
 end)
 
 os.remove(LOG)
-log("загружен v9 (призрак машины + полоска, поиск по номеру) (лог: " .. LOG .. "): /tcar plate <номер> | off | car real|box|off | line on|off | occ off|on | far on|off | swap | col | dump | cars")
+log("загружен v11 (призрак машины + полоска, поиск по номеру) (лог: " .. LOG .. "): /tcar plate <номер> | off | car real|box|off | line on|off | occ off|on | far on|off | swap | col | dump | cars")

@@ -60,6 +60,7 @@ static int ahk_cmd_allowed(const char *cmd)
         return !strcmp(a, "off") || !strcmp(a, "status") || !strcmp(a, "cars") ||
                !strcmp(a, "dump") || !strcmp(a, "swap") || !strcmp(a, "col");
     }
+    if (!strcmp(a, "nums")) return !strcmp(b, "on") || !strcmp(b, "off");
     if (!strcmp(a, "car"))  return !strcmp(b, "real") || !strcmp(b, "box") || !strcmp(b, "off");
     if (!strcmp(a, "line")) return !strcmp(b, "on") || !strcmp(b, "off");
     if (!strcmp(a, "occ"))  return !strcmp(b, "on") || !strcmp(b, "off");
