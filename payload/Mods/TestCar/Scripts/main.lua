@@ -1,8 +1,7 @@
--- TestCar v6: машина-призрак сквозь стены + полоска-указатель. Поиск по серверному ID (NetworkID).
--- v6: указатель за краем экрана идёт по настоящему направлению; если машина выгрузилась/в пуле — оранжевая полоска на
---     последнюю известную позицию; /tcar far on|off — дальняя прорисовка; в %TEMP%\tcar_log.txt раз в ~3 с пишется позиция.
+-- TestCar v9: машина-призрак сквозь стены + полоска-указатель. Поиск по НОМЕРУ машины.
 --
--- /tcar <type>             показать ближайшую машину этого типа (по умолчанию: призрак машины + мягкая полоска)
+-- /tcar plate <номер>      показать машину с этим номером; регион можно дописать слитно (А123ВС или А123ВС77).
+--                          Пробелы, регистр и похожие буквы (рус./лат.) не важны
 -- /tcar off                убрать всё и вернуть материалы машины
 -- /tcar car real|box|off   real = настоящая машина-призрак, box = каркас, off = без машины
 -- /tcar line on|off        мягкая полоска + точка на машине
@@ -48,6 +47,20 @@ local function flog(s)
 end
 local function log(s) print("[TestCar] " .. s .. "\n"); flog(s) end
 local function state(s) if s ~= lastState then lastState = s; log(s) end end
+-- номер лежит в обычных (не UPROPERTY) полях компонента: объявляем их по смещениям.
+-- Смещения сняты с текущей сборки HassleOnline-Win64-Shipping.exe, после обновления игры перепроверить.
+local plateReady, plateErr = pcall(function()
+    for _, p in ipairs({
+        { "AhkPlateType",   PropertyTypes.ByteProperty, 0xC0 },
+        { "AhkPlateNumber", PropertyTypes.StrProperty,  0xC8 },
+        { "AhkPlateRegion", PropertyTypes.StrProperty,  0xD8 },
+    }) do
+        RegisterCustomProperty({ Name = p[1], Type = p[2], OffsetInternal = p[3],
+            BelongsToClass = "/Script/HassleOnline.LicensePlateComponent" })
+    end
+end)
+if not plateReady then log("поля номера не объявлены: " .. tostring(plateErr)) end
+
 local function valid(o)
     local ok, r = pcall(function() return o ~= nil and o:IsValid() end)
     return ok and r
@@ -83,6 +96,49 @@ end
 local function netId(v)
     local ok, id = pcall(function() return v.NetworkID end)
     if ok and type(id) == "number" then return math.tointeger(id) or id end
+end
+
+---------------------------------------------------------------------------
+-- номер машины
+---------------------------------------------------------------------------
+-- русские буквы, которые на номерах выглядят как латинские
+local LOOKALIKE = { [0x410] = "A", [0x412] = "B", [0x415] = "E", [0x41A] = "K", [0x41C] = "M", [0x41D] = "H",
+    [0x41E] = "O", [0x420] = "P", [0x421] = "C", [0x422] = "T", [0x423] = "Y", [0x425] = "X", [0x406] = "I" }
+
+-- к одному виду: без пробелов и дефисов, заглавные, кириллица-двойники -> латиница
+local function normPlate(s)
+    local out = {}
+    local ok = pcall(function()
+        for _, c in utf8.codes(s or "") do
+            if c < 128 then
+                local ch = string.char(c)
+                if ch:match("%w") then out[#out + 1] = ch:upper() end
+            elseif c >= 0x400 and c <= 0x4FF then
+                if c >= 0x430 and c <= 0x44F then c = c - 32
+                elseif c >= 0x450 and c <= 0x45F then c = c - 80 end
+                if c == 0x401 then c = 0x415 end
+                out[#out + 1] = LOOKALIKE[c] or utf8.char(c)
+            end
+        end
+    end)
+    return ok and table.concat(out) or ""
+end
+
+-- номер и регион машины; nil, если прочитать нельзя
+local function plateOf(car)
+    if not plateReady then return nil end
+    local ok, num, reg = pcall(function()
+        local c = car.LicensePlateComponent
+        if not c:IsValid() then return nil end
+        return c.AhkPlateNumber:ToString(), c.AhkPlateRegion:ToString()
+    end)
+    if ok then return num, reg end
+end
+
+local function plateMatch(car, want)
+    local num, reg = plateOf(car)
+    local n = normPlate(num)
+    return n ~= "" and (want == n or want == n .. normPlate(reg))
 end
 
 ---------------------------------------------------------------------------
@@ -149,7 +205,8 @@ local function carsInfo()
     local list, parts = allVehicles(), {}
     for i = 1, math.min(30, #list) do
         local v = list[i]
-        parts[#parts + 1] = string.format("[net=%s type=%s cfg=%s]", tostring(netId(v)), tostring((typeOf(v))), tostring((cfgName(v))))
+        local num, reg = plateOf(v)
+        parts[#parts + 1] = string.format("[номер=%s регион=%s net=%s type=%s]", tostring(num), tostring(reg), tostring(netId(v)), tostring((typeOf(v))))
     end
     return "машин в мире: " .. #list .. " " .. table.concat(parts, " ")
 end
@@ -192,23 +249,21 @@ local function dump()
     log("дамп записан в " .. DUMP)
 end
 
--- ближайшая к камере машина нужного типа (своя не считается)
+-- ближайшая к камере машина с нужным номером (своя не считается)
 local pickAddr, foundCount = nil, 0
 local function findCar(want)
     local pc = UEHelpers.GetPlayerController()
     local cam = pc.PlayerCameraManager:GetCameraLocation()
     local myAddr
     pcall(function() myAddr = pc.Pawn.Vehicle:GetAddress() end)
-    local best, bestD, cur, curD, source
+    local best, bestD, cur, curD
     foundCount = 0
     for _, v in ipairs(allVehicles()) do
-        local t, src = typeOf(v)
-        if t == want and prop(v, "bHidden") ~= true and v:GetAddress() ~= myAddr then
+        if plateMatch(v, want) and prop(v, "bHidden") ~= true and v:GetAddress() ~= myAddr then
             local ok, x, y, z = pcall(function() return vecXYZ(v:K2_GetActorLocation()) end)
             if ok and x and math.abs(x) + math.abs(y) + math.abs(z) >= 1 and z > -20000 then
                 local d = math.sqrt((x - cam.X) ^ 2 + (y - cam.Y) ^ 2 + (z - cam.Z) ^ 2)
                 foundCount = foundCount + 1
-                source = src
                 if not bestD or d < bestD then best, bestD = v, d end
                 if v:GetAddress() == pickAddr then cur, curD = v, d end
             end
@@ -217,7 +272,7 @@ local function findCar(want)
     -- не прыгаем между машинами: меняем цель, только если другая ближе на 10 м
     if cur and curD <= bestD + 1000 then best = cur end
     pickAddr = best and best:GetAddress() or nil
-    return best, source
+    return best
 end
 
 ---------------------------------------------------------------------------
@@ -555,7 +610,7 @@ end
 local function draw()
     xr.tick = xr.tick + 1
     if not target then return hide() end
-    local car, source = findCar(target)
+    local car = findCar(target)
 
     -- машина «есть», но позиция мусорная (актор в пуле / не прогружена) — считаем, что её нет
     local px, py, pz, junk
@@ -579,7 +634,7 @@ local function draw()
                 tostring(target), car and "в пуле (позиция недействительна)" or "не прогружена", os.time() - ls.t))
             return
         end
-        state("машин типа " .. target .. " рядом нет")
+        state(plateReady and ("машины с номером " .. target .. " рядом нет") or "номера читать нечем, см. начало лога")
         if dumpedFor ~= target and #allVehicles() > 0 then dumpedFor = target; log(carsInfo()); dump() end
         return hide()
     end
@@ -646,7 +701,7 @@ local function draw()
 
     hideUnused()
     ui.w:SetVisibility(3)
-    state(string.format("тип %s: найдено %d, показана ближайшая net=%s (%s), car=%s, line=%s", tostring(target), foundCount, tostring(netId(car)), source, carMode, tostring(showLine)))
+    state(string.format("номер %s: найдено %d, показана ближайшая net=%s, car=%s, line=%s", tostring(target), foundCount, tostring(netId(car)), carMode, tostring(showLine)))
 end
 
 ---------------------------------------------------------------------------
@@ -688,9 +743,9 @@ local function command(arg)
         log("габариты только по коллизии: " .. tostring(onlyCol))
         return
     end
-    local id = math.tointeger(tonumber(a1))
-    if id and id >= 0 then target = id; lastState = ""; pickAddr, dumpedFor = nil, nil; log("ищу машины типа " .. id)
-    else log("использование: tcar <type> | off | car real|box|off | line on|off | occ off|on | swap | col | dump | cars") end
+    local plate = a1 == "plate" and normPlate(a2) or ""
+    if plate ~= "" then target = plate; lastSeen = {}; lastState = ""; pickAddr, dumpedFor = nil, nil; log("ищу машину с номером " .. plate)
+    else log("использование: tcar plate <номер> | off | car real|box|off | line on|off | occ off|on | swap | col | dump | cars") end
 end
 
 local busy = false
@@ -715,4 +770,4 @@ LoopAsync(30, function()
 end)
 
 os.remove(LOG)
-log("загружен v8 (призрак машины + полоска, поиск по типу машины) (лог: " .. LOG .. "): /tcar <type> | off | car real|box|off | line on|off | occ off|on | far on|off | swap | col | dump | cars")
+log("загружен v9 (призрак машины + полоска, поиск по номеру) (лог: " .. LOG .. "): /tcar plate <номер> | off | car real|box|off | line on|off | occ off|on | far on|off | swap | col | dump | cars")

@@ -22,11 +22,15 @@ static int ahk_url_decode(const char *src, size_t srclen, char *out, size_t cap)
     return (int)n;
 }
 
-static int ahk_is_digits(const char *s)
+/* номер машины: латиница, цифры и байты UTF-8 (кириллица); без пробелов и управляющих символов */
+static int ahk_is_plate(const char *s)
 {
     size_t i, n = strlen(s);
-    if (n == 0 || n > 9) return 0;
-    for (i = 0; i < n; i++) if (s[i] < '0' || s[i] > '9') return 0;
+    if (n == 0 || n > 32) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80 && !isalnum(c)) return 0;
+    }
     return 1;
 }
 
@@ -36,7 +40,9 @@ static int ahk_cmd_allowed(const char *cmd)
     char a[16], b[16];
     int n = 0;
     a[0] = b[0] = 0;
-    if (!cmd || !*cmd || strlen(cmd) > 24) return 0;
+    if (!cmd || !*cmd) return 0;
+    if (!strncmp(cmd, "plate ", 6)) return ahk_is_plate(cmd + 6);
+    if (strlen(cmd) > 24) return 0;
     {
         const char *sp = strchr(cmd, ' ');
         if (!sp) {
@@ -51,7 +57,7 @@ static int ahk_cmd_allowed(const char *cmd)
         }
     }
     if (n == 1) {
-        return ahk_is_digits(a) || !strcmp(a, "off") || !strcmp(a, "status") || !strcmp(a, "cars") ||
+        return !strcmp(a, "off") || !strcmp(a, "status") || !strcmp(a, "cars") ||
                !strcmp(a, "dump") || !strcmp(a, "swap") || !strcmp(a, "col");
     }
     if (!strcmp(a, "car"))  return !strcmp(b, "real") || !strcmp(b, "box") || !strcmp(b, "off");
