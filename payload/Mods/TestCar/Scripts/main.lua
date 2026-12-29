@@ -1,4 +1,4 @@
--- TestCar v11: машина-призрак сквозь стены + полоска-указатель. Поиск по НОМЕРУ машины.
+-- TestCar v12: машина-призрак сквозь стены + полоска-указатель. Поиск по НОМЕРУ машины.
 --
 -- /tcar plate <номер>      показать машину с этим номером; регион можно дописать слитно (А123ВС или А123ВС77).
 --                          Пробелы, регистр и похожие буквы (рус./лат.) не важны
@@ -521,15 +521,21 @@ end
 ---------------------------------------------------------------------------
 -- габариты (для каркаса box и центра машины)
 ---------------------------------------------------------------------------
+local boxWarned = false
 local function getBox(car, id)
     local o, e = {}, {}
-    local ok, r1, r2 = pcall(function() return car:GetActorBounds(onlyCol, o, e) end)
-    if not ok then return nil end
-    local ox, oy, oz = vecXYZ(o)
-    if not ox then ox, oy, oz = vecXYZ(r1) end
-    local ex, ey, ez = vecXYZ(e)
-    if not ex then ex, ey, ez = vecXYZ(r2) end
-    if not (ox and ex) then return nil end
+    pcall(function() car:GetActorBounds(onlyCol, o, e, false) end)
+    local ox, oy, oz = vecXYZ(o.Origin or o)
+    local ex, ey, ez = vecXYZ(e.BoxExtent or e)
+    local measured = ox ~= nil and ex ~= nil and ex > 1
+    if not measured then -- габариты не прочитались: каркас стандартного размера вокруг машины
+        local okL, l = pcall(function() return car:K2_GetActorLocation() end)
+        if not okL then return nil end
+        ox, oy, oz = vecXYZ(l)
+        if not ox then return nil end
+        ez = 75
+        if not boxWarned then boxWarned = true; flog("габариты не читаются, каркас стандартного размера") end
+    end
 
     local fx, fy = 1, 0
     local okF, fw = pcall(function() return car:GetActorForwardVector() end)
@@ -544,7 +550,7 @@ local function getBox(car, id)
     local c, s = math.abs(fx), math.abs(fy)
     local det = c * c - s * s
     local d = dims[id] or { a = 230, b = 95 }
-    if math.abs(det) > 0.3 then
+    if measured and math.abs(det) > 0.3 then
         local a = (ex * c - ey * s) / det
         local b = (ey * c - ex * s) / det
         if a > 40 and b > 20 and a < 2000 and b < 1000 then
@@ -887,4 +893,4 @@ LoopAsync(30, function()
 end)
 
 os.remove(LOG)
-log("загружен v11 (призрак машины + полоска, поиск по номеру) (лог: " .. LOG .. "): /tcar plate <номер> | off | car real|box|off | line on|off | occ off|on | far on|off | swap | col | dump | cars")
+log("загружен v12 (призрак машины + полоска, поиск по номеру) (лог: " .. LOG .. "): /tcar plate <номер> | off | car real|box|off | line on|off | occ off|on | far on|off | swap | col | dump | cars")
