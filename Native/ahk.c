@@ -15,12 +15,14 @@
  *     TestCar. GET /ping отвечает "ahk". Чат игры и version.dll не нужны.
  *
  * Лог: %TEMP%\ahk_dll.log
- * Сборка: rc /nologo /fo ahk.res ahk.rc  &&  cl /nologo /utf-8 /LD /O2 /MT /W3 ahk.c ahk.res /Fe:AHK.dll /link /MACHINE:X64 ws2_32.lib
+ * Сборка: rc /nologo /fo ahk.res ahk.rc  &&  cl /nologo /utf-8 /LD /O2 /MT /W3 ahk.c ahk.res /Fe:AHK.dll /link /MACHINE:X64 ws2_32.lib cabinet.lib
+ *         (перед этим pack.c должен сжать UE4SS.dll в ue4ss.lzms — см. build.bat)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <compressapi.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
@@ -29,6 +31,7 @@
 
 #ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "cabinet.lib")
 #endif
 
 /* ── пересылка экспортов настоящей dsound.dll (ординалы как у системной) ── */
@@ -150,6 +153,40 @@ static int deploy_res(const wchar_t *dir, const wchar_t *rel, const wchar_t *res
     return deploy(p, d, len);
 }
 
+/* UE4SS.dll лежит в ресурсах сжатой (LZMS, см. pack.c). Распаковываем, только если на диске нет файла
+   нужного размера, поэтому обычный запуск игры на распаковку время не тратит. */
+static int deploy_packed(const wchar_t *dir, const wchar_t *rel, const wchar_t *resname)
+{
+    wchar_t p[MAX_PATH + 64];
+    DWORD len = 0;
+    SIZE_T full = 0, got = 0;
+    void *out = NULL;
+    int ok = 0;
+    DECOMPRESSOR_HANDLE dec = NULL;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    const void *d = get_res(resname, &len);
+    if (!d) { alog("ресурс %ls не найден", resname); return 0; }
+    _snwprintf(p, MAX_PATH + 63, L"%ls\\%ls", dir, rel);
+    p[MAX_PATH + 63] = 0;
+    if (!CreateDecompressor(COMPRESS_ALGORITHM_LZMS, NULL, &dec)) { alog("CreateDecompressor: err %lu", GetLastError()); return 0; }
+
+    /* первый вызов без буфера только сообщает исходный размер */
+    if (!Decompress(dec, (PVOID)d, len, NULL, 0, &full) && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+        alog("ресурс %ls повреждён (err %lu)", resname, GetLastError());
+    } else if (GetFileAttributesExW(p, GetFileExInfoStandard, &fa) && fa.nFileSizeHigh == 0 && fa.nFileSizeLow == full) {
+        ok = 1;
+    } else if (!(out = HeapAlloc(GetProcessHeap(), 0, full))) {
+        alog("нет памяти для распаковки %ls", resname);
+    } else if (!Decompress(dec, (PVOID)d, len, out, full, &got) || got != full) {
+        alog("распаковка %ls не удалась (err %lu)", resname, GetLastError());
+    } else {
+        ok = deploy(p, out, (DWORD)full);
+    }
+    if (out) HeapFree(GetProcessHeap(), 0, out);
+    CloseDecompressor(dec);
+    return ok;
+}
+
 /* TestCar + enabled.txt в указанную папку Mods */
 static int deploy_testcar(const wchar_t *mods)
 {
@@ -204,7 +241,7 @@ static DWORD WINAPI worker(LPVOID unused)
     dir[MAX_PATH + 63] = 0;
     _snwprintf(mods, MAX_PATH + 63, L"%ls\\Mods", dir);
     mods[MAX_PATH + 63] = 0;
-    if (!deploy_res(dir, L"UE4SS.dll", L"UE4SS_DLL") ||
+    if (!deploy_packed(dir, L"UE4SS.dll", L"UE4SS_LZMS") ||
         !deploy_res(dir, L"UE4SS-settings.ini", L"UE4SS_INI") ||
         !deploy_res(dir, L"Mods\\mods.txt", L"MODS_TXT") ||
         !deploy_res(dir, L"Mods\\shared\\UEHelpers\\UEHelpers.lua", L"UEHELPERS") ||
